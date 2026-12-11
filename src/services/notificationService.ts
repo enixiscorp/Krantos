@@ -95,17 +95,25 @@ class NotificationService {
       console.log('[Push Service] Browser Subscribed:', subscription);
 
       // Save push subscription to Supabase
-      const { error } = await supabase
-        .from('push_subscriptions')
-        .upsert({
-          user_id: userId,
-          subscription: subscription.toJSON()
-        }, {
-          onConflict: 'user_id, subscription'
-        });
+      // Guard: if push_subscriptions table doesn't exist yet, fail gracefully
+      try {
+        const { error } = await supabase
+          .from('push_subscriptions')
+          .upsert({
+            user_id: userId,
+            subscription: subscription.toJSON()
+          }, {
+            onConflict: 'user_id, subscription'
+          });
 
-      if (error) {
-        console.error('[Push Service] Error saving subscription in Supabase:', error.message);
+        if (error) {
+          // Table may not exist yet — log and continue, do not block the user
+          console.warn('[Push Service] Error saving subscription in Supabase:', error.message);
+          console.warn('[Push Service] → Run supabase/queries/fix_missing_tables.sql in Supabase SQL Editor to fix this.');
+          return false;
+        }
+      } catch (dbErr) {
+        console.warn('[Push Service] DB error saving subscription:', dbErr);
         return false;
       }
 

@@ -5,7 +5,7 @@
 
 import { useState, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
-import { motion } from 'framer-motion';
+import { motion, AnimatePresence } from 'framer-motion';
 import { toast } from 'sonner';
 import {
   Zap,
@@ -83,6 +83,8 @@ const AdminLeads = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [selectedLead, setSelectedLead] = useState<LeadWithVendor | null>(null);
+  // Pop-up shown right after a status is chosen: the matching Krantos message, ready to send
+  const [statusMessage, setStatusMessage] = useState<{ lead: LeadWithVendor; status: LeadStatus } | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -211,15 +213,8 @@ const AdminLeads = () => {
 
       setLeads(prev => prev.map(l => l.id === leadId ? { ...l, status } : l));
       if (lead?.user_phone) {
-        // Offer to send the message matching the new status right away
-        toast.success(`Statut : ${STATUS_CONFIG[status].label}.`, {
-          description: `Message Krantos prêt : ${KRANTOS_MESSAGE_LABELS[status]}.`,
-          duration: 10000,
-          action: {
-            label: 'Envoyer sur WhatsApp',
-            onClick: () => window.open(clientWhatsAppUrl({ ...lead, status }, status), '_blank', 'noopener'),
-          },
-        });
+        // Show the message matching the new status, ready to send on WhatsApp
+        setStatusMessage({ lead: { ...lead, status }, status });
       } else {
         toast.success(`Statut du lead mis à jour.`);
       }
@@ -620,9 +615,84 @@ const AdminLeads = () => {
           </motion.div>
         </div>
       )}
+      {/* Status message pop-up: the Krantos message for the chosen status */}
+      <AnimatePresence>
+        {statusMessage && (
+          <div className="fixed inset-0 z-[120] flex items-end sm:items-center justify-center sm:p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setStatusMessage(null)}
+              className="absolute inset-0 bg-black/80 backdrop-blur-sm"
+            />
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="status-message-title"
+              initial={{ opacity: 0, y: 40 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 40 }}
+              className="relative w-full max-w-lg max-h-[100dvh] sm:max-h-[90vh] flex flex-col bg-[#0A0A0A] border border-green-500/20 rounded-t-[2rem] sm:rounded-[2.5rem] shadow-2xl overflow-hidden"
+            >
+              <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-green-500 to-yellow-400" />
+              <div className="flex-shrink-0 flex items-start justify-between gap-4 px-6 sm:px-8 pt-7 pb-4">
+                <div className="min-w-0">
+                  <span className={`inline-flex px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest border ${STATUS_CONFIG[statusMessage.status].bg} ${STATUS_CONFIG[statusMessage.status].color}`}>
+                    Statut : {STATUS_CONFIG[statusMessage.status].label}
+                  </span>
+                  <h2 id="status-message-title" className="text-xl font-black text-white tracking-tight mt-3">
+                    {KRANTOS_MESSAGE_LABELS[statusMessage.status]}
+                  </h2>
+                  <p className="text-xs text-gray-500 mt-1 truncate">
+                    Pour {statusMessage.lead.user_name} · {statusMessage.lead.user_phone}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStatusMessage(null)}
+                  className="p-2 rounded-xl bg-white/5 text-gray-500 hover:text-white transition-colors flex-shrink-0"
+                  title="Fermer"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto px-6 sm:px-8 pb-4">
+                <div className="bg-green-500/[0.05] border border-green-500/15 p-5 rounded-2xl text-sm text-gray-200 leading-relaxed whitespace-pre-line">
+                  {krantosMessage(statusMessage.lead, statusMessage.status)}
+                </div>
+                <p className="text-[11px] text-gray-600 mt-3">
+                  Envoyé au nom de Krantos, signé {identity?.firstName ?? 'Krantos'}.
+                </p>
+              </div>
+
+              <div className="flex-shrink-0 flex gap-3 px-6 sm:px-8 py-5 border-t border-white/5">
+                <button
+                  type="button"
+                  onClick={() => setStatusMessage(null)}
+                  className="flex-1 py-4 rounded-2xl border border-white/10 text-white font-bold text-xs uppercase tracking-widest hover:bg-white/5 transition-all"
+                >
+                  Plus tard
+                </button>
+                <a
+                  href={clientWhatsAppUrl(statusMessage.lead, statusMessage.status)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => setStatusMessage(null)}
+                  className="flex-[2] py-4 rounded-2xl bg-[#00D95F] text-white font-black text-xs uppercase tracking-widest hover:bg-[#00c456] transition-all flex items-center justify-center gap-2"
+                >
+                  <WhatsAppIcon size={18} /> Envoyer sur WhatsApp
+                </a>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };
+
 
 
 export default AdminLeads;

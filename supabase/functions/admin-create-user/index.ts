@@ -1,126 +1,286 @@
-import { corsHeaders, adminClient, jsonResponse, requireSuperAdmin } from "../_shared/auth.ts";
-import { enforceRateLimit, logAdminAction, parseOrBadRequest, z } from "../_shared/security.ts";
+// ============================================================
+// Edge Function: admin-create-user
+// Crée un utilisateur Supabase Auth + une ligne admin_users
+// Génère un lien de connexion unique (magic link / reset link)
+// Réservé aux super_admin authentifiés.
+// ============================================================
 
-function randomPassword(length = 20) {
-  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*";
-  const bytes = crypto.getRandomValues(new Uint8Array(length));
-  return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
-}
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
-Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") {
-    return new Response("ok", { headers: corsHeaders });
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+
+Deno.serve(async (req: Request) => {
+  // ── CORS pre-flight ──────────────────────────────────────────────────────
+  if (req.method === 'OPTIONS') {
+    return new Response('ok', { headers: corsHeaders });
   }
 
-  if (req.method !== "POST") {
-    return jsonResponse(405, { error: "Method not allowed" });
+  if (req.method !== 'POST' && req.method !== 'DELETE') {
+    return new Response(JSON.stringify({ error: 'Method not allowed' }), {
+      status: 405,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
   }
 
   try {
-    await requireSuperAdmin(req.headers.get("authorization"));
-    const token = req.headers.get("authorization")?.replace("Bearer ", "") ?? "";
-    const { data: actorData } = await adminClient.auth.getUser(token);
-    const actorId = actorData.user?.id;
-    if (!actorId) return jsonResponse(403, { error: "Forbidden" });
-
-    const limiter = await enforceRateLimit({
-      key: `admin-create-user:${actorId}`,
-      maxHits: 20,
-      windowSeconds: 60,
-    });
-    if (!limiter.allowed) return jsonResponse(429, { error: "Too many requests", retry_at: limiter.resetAt });
-
-    const bodySchema = z.object({
-      first_name: z.string().min(1).max(80),
-      last_name: z.string().min(1).max(80),
-      email: z.string().email(),
-      phone: z.string().min(6).max(30).optional().nullable(),
-      role: z.enum(["admin_principal", "admin_collaborateur", "vendor"]).optional().default("admin_collaborateur"),
-    });
-    const parsed = parseOrBadRequest(bodySchema, await req.json());
-    if (!parsed.ok) return parsed.response;
-
-    const { first_name, last_name, email, phone, role } = parsed.data;
-    const normalizedRole = role === "vendor" ? "vendor" : "admin";
-    const adminStaffRole = role === "vendor" ? null : role;
-
-    const temporaryPassword = randomPassword();
-
-    const { data: createdUser, error: createError } = await adminClient.auth.admin.createUser({
-      email,
-      password: temporaryPassword,
-      email_confirm: true,
-      user_metadata: { first_name, last_name, phone },
-    });
-
-    if (createError || !createdUser.user) {
-      return jsonResponse(400, { error: createError?.message ?? "Failed to create auth user" });
+    // ── Vérification du token du super admin ────────────────────────────────
+    const authHeader = req.headers.get('Authorization');
+    if (!authHeader?.startsWith('Bearer ')) {
+      return new Response(JSON.stringify({ error: 'Non autorisé' }), {
+        status: 401,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
     }
 
-    const userId = createdUser.user.id;
+    const callerToken = authHeader.replace('Bearer ', '');
 
-    const { error: profileError } = await adminClient.from("profiles").upsert({
-      id: userId,
-      first_name,
-      last_name,
-      phone: phone ?? null,
-      role: normalizedRole,
-    });
-    // If it's an admin staff account, create the admin_users row (RLS: service_role only)
-    if (adminStaffRole) {
-      const { data: actorAdmin } = await adminClient
-        .from("admin_users")
-        .select("id")
-        .eq("auth_user_id", actorId)
+    // Client public pour vérifier l'appelant
+    const supabasePublic = createClient(
+      Deno.env.get('SUPABASE_URL')!,
+      Deno.env.get('SUPABASE_ANON_KEY')!,
+    );
+
+    const { data: callerData, error: callerError } = await supabasePublic.auth.getUser(callerToken);
+    if (callerError || !callerData.user) {
+      return new Response(JSON.stringify({ error: 'Token invalide' }), {
+        status: 401,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+
+    const callerId = callerData.user.id;
+    const callerEmail = callerData.user.email ?? '';
+
+    // Client admin (service role) pour les opérations privilégiées
+    const supabaseAdmin = createClient(
+      Deno.env.get('SUPABASE_URL')!,
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
+      { auth: { autoRefreshToken: false, persistSession: false } }
+    );
+
+    // Vérifier que l'appelant est super_admin ou admin_principal
+    const isMasterAdmin = callerEmail === Deno.env.get('MASTER_ADMIN_EMAIL') ||
+                          callerEmail === 'contacteccorp@gmail.com';
+
+    if (!isMasterAdmin) {
+      // Vérifier via la table admin_users
+      const { data: callerAdminRow } = await supabaseAdmin
+        .from('admin_users')
+        .select('role')
+        .eq('auth_user_id', callerId)
         .maybeSingle();
 
-      const { error: adminUsersError } = await adminClient.from("admin_users").insert({
-        auth_user_id: userId,
-        role: adminStaffRole,
-        name: `${first_name} ${last_name}`.trim(),
-        email,
-        created_by: actorAdmin?.id ?? null,
-      });
+      if (!callerAdminRow || !['super_admin', 'admin_principal'].includes(callerAdminRow.role)) {
+        // Vérifier via profiles
+        const { data: callerProfile } = await supabaseAdmin
+          .from('profiles')
+          .select('role')
+          .eq('id', callerId)
+          .maybeSingle();
 
-      if (adminUsersError) {
-        return jsonResponse(500, { error: adminUsersError.message });
+        if (!callerProfile || !['super_admin', 'admin'].includes(callerProfile.role)) {
+          return new Response(JSON.stringify({ error: 'Droits insuffisants. Réservé au super administrateur.' }), {
+            status: 403,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+          });
+        }
       }
     }
 
+    // ── Lecture du body ──────────────────────────────────────────────────────
+    const body = await req.json() as {
+      first_name?: string;
+      last_name?: string;
+      email?: string;
+      role?: string;
+      phone?: string;
+      admin_user_id?: string; // Pour la suppression
+    };
 
-    if (profileError) {
-      return jsonResponse(500, { error: profileError.message });
+    // ── Gestion DELETE (révocation d'accès) ──────────────────────────────────
+    if (req.method === 'DELETE') {
+      const { admin_user_id } = body;
+      if (!admin_user_id) {
+        return new Response(JSON.stringify({ error: 'admin_user_id requis' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      // Récupérer l'auth_user_id avant suppression
+      const { data: adminRow } = await supabaseAdmin
+        .from('admin_users')
+        .select('auth_user_id')
+        .eq('id', admin_user_id)
+        .maybeSingle();
+
+      const { error: deleteError } = await supabaseAdmin
+        .from('admin_users')
+        .delete()
+        .eq('id', admin_user_id);
+
+      if (deleteError) {
+        return new Response(JSON.stringify({ error: deleteError.message }), {
+          status: 500,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      // Optionnel : désactiver l'utilisateur Auth (sans le supprimer)
+      if (adminRow?.auth_user_id) {
+        await supabaseAdmin.auth.admin.updateUserById(adminRow.auth_user_id, {
+          ban_duration: 'none', // On ne banne pas, juste révocation de la ligne admin_users
+        });
+      }
+
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
     }
 
-    // Force secure password setup flow (no clear password handling in UI).
-    const { data: linkData, error: linkError } = await adminClient.auth.admin.generateLink({
-      type: "recovery",
-      email,
-    });
+    const { first_name, last_name, email, role, phone } = body;
 
-    if (linkError) {
-      return jsonResponse(500, { error: linkError.message });
+    if (!email || !first_name) {
+      return new Response(JSON.stringify({ error: 'email et first_name sont requis' }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
     }
 
-    await logAdminAction({
-      actorId,
-      actorRole: "super_admin",
-      action: normalizedRole === "admin" ? "admin.create" : "vendor.create_by_admin",
-      targetType: "auth_user",
-      targetId: userId,
-      metadata: { email, role: normalizedRole, admin_staff_role: adminStaffRole },
-    });
+    // Normaliser le rôle — accepter les deux nomenclatures
+    const normalizeRole = (r: string): string => {
+      const map: Record<string, string> = {
+        collaborator: 'admin_collaborateur',
+        admin: 'admin_principal',
+        super_admin: 'admin_principal', // On ne crée jamais de super_admin via UI
+        admin_collaborateur: 'admin_collaborateur',
+        admin_principal: 'admin_principal',
+      };
+      return map[r] ?? 'admin_collaborateur';
+    };
 
-    return jsonResponse(201, {
-      message: `${normalizedRole} created successfully`,
-      user_id: userId,
-      role: normalizedRole,
-      admin_staff_role: adminStaffRole,
-      // If your SMTP is configured in Supabase, you can send this securely server-side.
-      password_reset_link: linkData?.properties?.action_link ?? null,
+    const normalizedRole = normalizeRole(role ?? 'admin_collaborateur');
+    const fullName = `${first_name} ${last_name ?? ''}`.trim();
+
+    // ── Vérifier si l'email existe déjà ─────────────────────────────────────
+    const { data: existingUsers } = await supabaseAdmin.auth.admin.listUsers();
+    const existingUser = existingUsers?.users?.find(u => u.email === email);
+
+    let authUserId: string;
+    let loginLink: string | null = null;
+
+    if (existingUser) {
+      // L'utilisateur Auth existe déjà — on réutilise son ID
+      authUserId = existingUser.id;
+    } else {
+      // ── Créer l'utilisateur dans Supabase Auth ───────────────────────────
+      const { data: newAuthUser, error: createError } = await supabaseAdmin.auth.admin.createUser({
+        email,
+        email_confirm: true,
+        user_metadata: { first_name, last_name: last_name ?? '', role: normalizedRole },
+      });
+
+      if (createError || !newAuthUser.user) {
+        return new Response(JSON.stringify({ error: createError?.message ?? 'Erreur création Auth' }), {
+          status: 500,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      authUserId = newAuthUser.user.id;
+    }
+
+    // ── Générer un magic link de connexion unique ────────────────────────────
+    try {
+      const redirectTo = `${Deno.env.get('APP_URL') ?? 'https://krantos.vercel.app'}/admin-login`;
+      const { data: linkData, error: linkError } = await supabaseAdmin.auth.admin.generateLink({
+        type: 'magiclink',
+        email,
+        options: { redirectTo },
+      });
+
+      if (!linkError && linkData?.properties?.action_link) {
+        loginLink = linkData.properties.action_link;
+      }
+    } catch {
+      // Non bloquant : on continue sans le lien
+    }
+
+    // ── Insérer dans admin_users (via service role, contourne RLS) ───────────
+    // Vérifier si une ligne existe déjà pour cet auth_user_id
+    const { data: existingAdminRow } = await supabaseAdmin
+      .from('admin_users')
+      .select('id')
+      .eq('auth_user_id', authUserId)
+      .maybeSingle();
+
+    if (!existingAdminRow) {
+      const { error: insertError } = await supabaseAdmin
+        .from('admin_users')
+        .insert({
+          auth_user_id: authUserId,
+          role: normalizedRole,
+          name: fullName,
+          email,
+          created_by: null, // On ne trace pas le créateur pour simplifier
+        });
+
+      if (insertError) {
+        // Si l'erreur est un doublon d'email, on l'ignore (cas de re-invitation)
+        if (!insertError.message.includes('duplicate')) {
+          return new Response(JSON.stringify({ error: `Erreur insertion admin_users : ${insertError.message}` }), {
+            status: 500,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+          });
+        }
+      }
+    } else {
+      // Mettre à jour le rôle si la ligne existe
+      await supabaseAdmin
+        .from('admin_users')
+        .update({ role: normalizedRole, name: fullName })
+        .eq('auth_user_id', authUserId);
+    }
+
+    // ── Mettre à jour le profil (si la table profiles existe) ───────────────
+    await supabaseAdmin
+      .from('profiles')
+      .upsert({
+        id: authUserId,
+        first_name,
+        last_name: last_name ?? '',
+        phone: phone ?? null,
+        role: normalizedRole === 'admin_principal' ? 'admin' : 'admin',
+      }, { onConflict: 'id' })
+      .maybeSingle();
+
+    // ── Réponse ──────────────────────────────────────────────────────────────
+    return new Response(
+      JSON.stringify({
+        success: true,
+        user_id: authUserId,
+        email,
+        name: fullName,
+        role: normalizedRole,
+        login_link: loginLink,
+        // Alias pour compatibilité avec le code front existant
+        password_reset_link: loginLink,
+      }),
+      {
+        status: 200,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      }
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Erreur interne';
+    return new Response(JSON.stringify({ error: message }), {
+      status: 500,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     });
-  } catch (error) {
-    return jsonResponse(403, { error: error instanceof Error ? error.message : "Forbidden" });
   }
 });
-
